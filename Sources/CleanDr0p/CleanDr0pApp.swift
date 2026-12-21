@@ -39,6 +39,15 @@ struct CleanDr0pApp: App {
                 }
                 .keyboardShortcut("o", modifiers: .command)
             }
+            CommandGroup(after: .appInfo) {
+                Button("Check for Updates…") {
+                    Task { @MainActor in
+                        AppViewModel.shared.showUpdatePopover = true
+                        AppViewModel.shared.checkForUpdates(silent: false)
+                    }
+                }
+                .keyboardShortcut("u", modifiers: .command)
+            }
         }
     }
 }

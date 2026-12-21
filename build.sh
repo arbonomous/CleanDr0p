@@ -45,34 +45,79 @@ EOF
     esac
 done
 
-ARCH_FLAGS=()
-if [ "$UNIVERSAL" = true ]; then
-    ARCH_FLAGS+=(--arch arm64 --arch x86_64)
-fi
-
-echo "==> Building ${APP_NAME} (Release)..."
-if [ "${#ARCH_FLAGS[@]}" -gt 0 ]; then
-    swift build -c release "${ARCH_FLAGS[@]}" --package-path "$SCRIPT_DIR"
-    BIN_DIR="$(swift build -c release "${ARCH_FLAGS[@]}" --package-path "$SCRIPT_DIR" --show-bin-path)"
-else
-    swift build -c release --package-path "$SCRIPT_DIR"
-    BIN_DIR="$(swift build -c release --package-path "$SCRIPT_DIR" --show-bin-path)"
-fi
-
-EXECUTABLE_SRC="$BIN_DIR/$APP_NAME"
-if [ ! -f "$EXECUTABLE_SRC" ]; then
-    echo "Error: Built executable not found at $EXECUTABLE_SRC" >&2
-    exit 1
-fi
-
 echo "==> Assembling ${APP_NAME}.app bundle..."
 rm -rf "$APP_BUNDLE" "$ICONSET_DIR"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
-cp "$EXECUTABLE_SRC" "$MACOS_DIR/$APP_NAME"
-chmod +x "$MACOS_DIR/$APP_NAME"
+if [ "$UNIVERSAL" = true ]; then
+    echo "==> Building ${APP_NAME} (Release • arm64)..."
+    swift build -c release --arch arm64 --package-path "$SCRIPT_DIR"
+    ARM_BIN_DIR="$(swift build -c release --arch arm64 --package-path "$SCRIPT_DIR" --show-bin-path)"
+    ARM_BIN="$ARM_BIN_DIR/$APP_NAME"
+
+    echo "==> Building ${APP_NAME} (Release • x86_64)..."
+    swift build -c release --arch x86_64 --package-path "$SCRIPT_DIR"
+    X86_BIN_DIR="$(swift build -c release --arch x86_64 --package-path "$SCRIPT_DIR" --show-bin-path)"
+    X86_BIN="$X86_BIN_DIR/$APP_NAME"
+
+    if [ ! -f "$ARM_BIN" ]; then
+        echo "Error: Built arm64 executable not found at $ARM_BIN" >&2
+        exit 1
+    fi
+    if [ ! -f "$X86_BIN" ]; then
+        echo "Error: Built x86_64 executable not found at $X86_BIN" >&2
+        exit 1
+    fi
+
+    echo "==> Creating universal binary with lipo..."
+    lipo -create "$ARM_BIN" "$X86_BIN" -output "$MACOS_DIR/$APP_NAME"
+    chmod +x "$MACOS_DIR/$APP_NAME"
+
+    BUILT_ARCHS="$(lipo -archs "$MACOS_DIR/$APP_NAME")"
+    echo "    Slices: $BUILT_ARCHS"
+    case " $BUILT_ARCHS " in
+        *" arm64 "*) ;;
+        *) echo "Error: Universal binary missing arm64 slice ($BUILT_ARCHS)" >&2; exit 1 ;;
+    esac
+    case " $BUILT_ARCHS " in
+        *" x86_64 "*) ;;
+        *) echo "Error: Universal binary missing x86_64 slice ($BUILT_ARCHS)" >&2; exit 1 ;;
+    esac
+else
+    echo "==> Building ${APP_NAME} (Release)..."
+    swift build -c release --package-path "$SCRIPT_DIR"
+    BIN_DIR="$(swift build -c release --package-path "$SCRIPT_DIR" --show-bin-path)"
+    EXECUTABLE_SRC="$BIN_DIR/$APP_NAME"
+
+    if [ ! -f "$EXECUTABLE_SRC" ]; then
+        echo "Error: Built executable not found at $EXECUTABLE_SRC" >&2
+        exit 1
+    fi
+
+    cp "$EXECUTABLE_SRC" "$MACOS_DIR/$APP_NAME"
+    chmod +x "$MACOS_DIR/$APP_NAME"
+fi
+
 cp "$SCRIPT_DIR/Resources/Info.plist" "$CONTENTS_DIR/Info.plist"
 printf 'APPL????' > "$CONTENTS_DIR/PkgInfo"
+
+STAMPED_BUILD_NUMBER="${BUILD_NUMBER:-$(git -C "$SCRIPT_DIR" rev-list --count HEAD 2>/dev/null || echo "1")}"
+STAMPED_COMMIT_SHA="${COMMIT_SHA:-$(git -C "$SCRIPT_DIR" rev-parse HEAD 2>/dev/null || echo "dev")}"
+STAMPED_SHORT_SHA="${SHORT_SHA:-$(git -C "$SCRIPT_DIR" rev-parse --short=7 HEAD 2>/dev/null || echo "dev")}"
+STAMPED_BUILD_DATE="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+
+if [ -x /usr/libexec/PlistBuddy ]; then
+    echo "==> Stamping build metadata (build ${STAMPED_BUILD_NUMBER} • ${STAMPED_SHORT_SHA})..."
+    /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${STAMPED_BUILD_NUMBER}" "$CONTENTS_DIR/Info.plist"
+    /usr/libexec/PlistBuddy -c "Set :CleanDr0pCommitSHA ${STAMPED_COMMIT_SHA}" "$CONTENTS_DIR/Info.plist" 2>/dev/null \
+        || /usr/libexec/PlistBuddy -c "Add :CleanDr0pCommitSHA string ${STAMPED_COMMIT_SHA}" "$CONTENTS_DIR/Info.plist"
+    /usr/libexec/PlistBuddy -c "Set :CleanDr0pShortSHA ${STAMPED_SHORT_SHA}" "$CONTENTS_DIR/Info.plist" 2>/dev/null \
+        || /usr/libexec/PlistBuddy -c "Add :CleanDr0pShortSHA string ${STAMPED_SHORT_SHA}" "$CONTENTS_DIR/Info.plist"
+    /usr/libexec/PlistBuddy -c "Set :CleanDr0pBuildDate ${STAMPED_BUILD_DATE}" "$CONTENTS_DIR/Info.plist" 2>/dev/null \
+        || /usr/libexec/PlistBuddy -c "Add :CleanDr0pBuildDate string ${STAMPED_BUILD_DATE}" "$CONTENTS_DIR/Info.plist"
+else
+    echo "    Note: PlistBuddy not found; skipping metadata stamping."
+fi
 
 if [ -f "$SCRIPT_DIR/Scripts/generate_icon.swift" ] && command -v iconutil >/dev/null 2>&1; then
     echo "==> Generating AppIcon.icns..."

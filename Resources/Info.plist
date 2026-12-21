@@ -22,6 +22,12 @@
     <string>1.0.0</string>
     <key>CFBundleVersion</key>
     <string>1</string>
+    <key>CleanDr0pCommitSHA</key>
+    <string>dev</string>
+    <key>CleanDr0pShortSHA</key>
+    <string>dev</string>
+    <key>CleanDr0pBuildDate</key>
+    <string></string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.utilities</string>
     <key>LSMinimumSystemVersion</key>

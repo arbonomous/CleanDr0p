@@ -1,0 +1,113 @@
+name: Build & Publish Universal Release
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-latest
+  cancel-in-progress: true
+
+jobs:
+  build-and-release:
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run unit tests
+        run: swift test
+
+      - name: Build universal CleanDr0p.app
+        env:
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          COMMIT_SHA="$(git rev-parse HEAD)"
+          SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+          BUILD_NUM="$(git rev-list --count HEAD)"
+          echo "COMMIT_SHA=$COMMIT_SHA" >> "$GITHUB_ENV"
+          echo "SHORT_SHA=$SHORT_SHA" >> "$GITHUB_ENV"
+          echo "BUILD_NUM=$BUILD_NUM" >> "$GITHUB_ENV"
+          BUILD_NUMBER="$BUILD_NUM" COMMIT_SHA="$COMMIT_SHA" SHORT_SHA="$SHORT_SHA" ./build.sh --universal
+
+      - name: Verify universal binary architectures
+        run: |
+          ARCHS="$(lipo -archs build/CleanDr0p.app/Contents/MacOS/CleanDr0p)"
+          echo "Verified architectures: $ARCHS"
+          echo "$ARCHS" | grep -qw arm64
+          echo "$ARCHS" | grep -qw x86_64
+
+      - name: Package zip and generate update manifest
+        run: |
+          ASSET_NAME="CleanDr0p-universal.zip"
+          ZIP_PATH="build/$ASSET_NAME"
+          rm -f "$ZIP_PATH" "build/update-manifest.json" "build/release-notes.md"
+
+          ditto -c -k --sequesterRsrc --keepParent build/CleanDr0p.app "$ZIP_PATH"
+
+          SHA256="$(shasum -a 256 "$ZIP_PATH" | awk '{print $1}')"
+          SIZE_BYTES="$(stat -f%z "$ZIP_PATH")"
+          VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' build/CleanDr0p.app/Contents/Info.plist)"
+          PUBLISHED_AT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+          NOTES="$(git log -n 6 --pretty=format:"- %s (%h)")"
+          DOWNLOAD_URL="https://github.com/${{ github.repository }}/releases/download/latest/${ASSET_NAME}"
+
+          export ASSET_NAME SHA256 SIZE_BYTES VERSION PUBLISHED_AT NOTES DOWNLOAD_URL
+          python3 - <<'PY'
+          import json, os
+
+          manifest = {
+              "version": os.environ["VERSION"],
+              "buildNumber": os.environ["BUILD_NUM"],
+              "commitSHA": os.environ["COMMIT_SHA"],
+              "shortSHA": os.environ["SHORT_SHA"],
+              "publishedAt": os.environ["PUBLISHED_AT"],
+              "releaseNotes": os.environ["NOTES"],
+              "assetName": os.environ["ASSET_NAME"],
+              "downloadURL": os.environ["DOWNLOAD_URL"],
+              "sha256": os.environ["SHA256"],
+              "sizeBytes": int(os.environ["SIZE_BYTES"]),
+          }
+          with open("build/update-manifest.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2)
+              f.write("\n")
+
+          release_notes = (
+              f"## CleanDr0p v{manifest['version']} (build {manifest['buildNumber']} • `{manifest['shortSHA']}`)\n\n"
+              f"Universal macOS build (`arm64` + `x86_64`) targeting macOS 13.0+.\n\n"
+              f"### Recent Changes\n{manifest['releaseNotes']}\n\n"
+              f"### Checksum\n- `{manifest['assetName']}` SHA-256: `{manifest['sha256']}`\n"
+          )
+          with open("build/release-notes.md", "w", encoding="utf-8") as f:
+              f.write(release_notes)
+          PY
+
+          cat build/update-manifest.json
+
+      - name: Update rolling latest GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git tag -f latest "$COMMIT_SHA"
+          git push -f origin latest
+
+          TITLE="CleanDr0p (latest • $SHORT_SHA)"
+          if gh release view latest >/dev/null 2>&1; then
+            # Upload zip first, then manifest so clients never observe a manifest pointing to a stale/partial zip.
+            gh release upload latest build/CleanDr0p-universal.zip --clobber
+            gh release upload latest build/update-manifest.json --clobber
+            gh release edit latest --title "$TITLE" --notes-file build/release-notes.md --latest
+          else
+            gh release create latest build/CleanDr0p-universal.zip build/update-manifest.json \
+              --title "$TITLE" \
+              --notes-file build/release-notes.md \
+              --latest
+          fi
