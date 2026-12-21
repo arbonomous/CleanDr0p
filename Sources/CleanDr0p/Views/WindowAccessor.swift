@@ -42,6 +42,7 @@ struct WindowConfigurator: NSViewRepresentable {
         guard let window = window else { return }
         window.titlebarAppearsTransparent = true
         window.titleVisibility = .hidden
+        window.titlebarSeparatorStyle = .none
         window.styleMask.insert(.fullSizeContentView)
         window.isOpaque = false
         window.backgroundColor = .clear

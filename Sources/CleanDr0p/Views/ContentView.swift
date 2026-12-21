@@ -12,8 +12,8 @@ struct ContentView: View {
 
             LinearGradient(
                 colors: [
-                    ObsidianTheme.canvasTop.opacity(0.84),
-                    ObsidianTheme.canvasBottom.opacity(0.92)
+                    ObsidianTheme.canvasTop.opacity(0.36),
+                    ObsidianTheme.canvasBottom.opacity(0.48)
                 ],
                 startPoint: .top,
                 endPoint: .bottom
@@ -82,23 +82,8 @@ struct ContentView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .animation(.easeInOut(duration: 0.2), value: stateAnimationKey)
             }
+            .ignoresSafeArea(.container, edges: .top)
         }
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(
-                    LinearGradient(
-                        colors: [
-                            viewModel.isTargetedForDrop ? ObsidianTheme.cyan.opacity(0.55) : Color.white.opacity(0.14),
-                            Color.white.opacity(0.04)
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    ),
-                    lineWidth: 0.75
-                )
-                .allowsHitTesting(false)
-                .ignoresSafeArea()
-        )
         .preferredColorScheme(.dark)
         .frame(minWidth: 460, idealWidth: 488, maxWidth: 640, minHeight: 540, idealHeight: 580, maxHeight: 860)
         .onDrop(of: [.fileURL], isTargeted: $viewModel.isTargetedForDrop) { providers in
@@ -115,7 +100,7 @@ struct ContentView: View {
         HStack(spacing: 10) {
             // Clear macOS window traffic lights.
             Spacer()
-                .frame(width: 68)
+                .frame(width: 72)
 
             HStack(spacing: 7) {
                 CleanDropMark(size: 13)
@@ -157,7 +142,7 @@ struct ContentView: View {
             }
         }
         .padding(.trailing, 14)
-        .frame(height: 44)
+        .frame(height: 38)
     }
 
     private var updatePillButton: some View {
