@@ -95,7 +95,8 @@ public enum RemovalService {
 
     public static func protectedReason(
         for url: URL,
-        homeDirectory: String = NSHomeDirectory()
+        homeDirectory: String = NSHomeDirectory(),
+        allowSelfBundle: Bool = false
     ) -> String? {
         let normalized = canonicalizeForProtectionCheck(url.path)
         let normalizedHome = canonicalizeForProtectionCheck(homeDirectory)
@@ -141,8 +142,9 @@ public enum RemovalService {
             }
         }
 
-        // Prevent CleanDr0p from uninstalling itself.
-        if Bundle.main.bundleIdentifier == "com.cleandr0p.app",
+        // Prevent CleanDr0p from uninstalling itself (exempted only during in-app self-update).
+        if !allowSelfBundle,
+           Bundle.main.bundleIdentifier == "com.cleandr0p.app",
            Bundle.main.bundleURL.pathExtension.lowercased() == "app" {
             let selfPath = canonicalizeForProtectionCheck(Bundle.main.bundleURL.path)
             if normalized == selfPath || normalized.hasPrefix(selfPath + "/") {
@@ -155,9 +157,10 @@ public enum RemovalService {
 
     public static func isProtectedPath(
         _ url: URL,
-        homeDirectory: String = NSHomeDirectory()
+        homeDirectory: String = NSHomeDirectory(),
+        allowSelfBundle: Bool = false
     ) -> Bool {
-        protectedReason(for: url, homeDirectory: homeDirectory) != nil
+        protectedReason(for: url, homeDirectory: homeDirectory, allowSelfBundle: allowSelfBundle) != nil
     }
 
     // MARK: - Standard Removal

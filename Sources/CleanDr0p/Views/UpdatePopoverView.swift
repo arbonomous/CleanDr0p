@@ -327,7 +327,7 @@ struct UpdatePopoverView: View {
         case .downloading: return "Downloading Update"
         case .verifying: return "Verifying Update"
         case .installing: return "Installing Update"
-        case .failed: return "Update Check Failed"
+        case .failed: return "Update Failed"
         }
     }
 

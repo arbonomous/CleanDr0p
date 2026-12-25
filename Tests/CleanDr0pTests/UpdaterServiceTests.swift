@@ -153,4 +153,33 @@ final class UpdaterServiceTests: XCTestCase {
             )
         )
     }
+
+    func testAllowSelfBundleStillBlocksSystemPaths() throws {
+        XCTAssertTrue(
+            RemovalService.isProtectedPath(
+                URL(fileURLWithPath: "/System/Applications/Safari.app"),
+                allowSelfBundle: true
+            )
+        )
+        XCTAssertTrue(
+            RemovalService.isProtectedPath(
+                URL(fileURLWithPath: "/Applications"),
+                allowSelfBundle: true
+            )
+        )
+        XCTAssertFalse(
+            RemovalService.isProtectedPath(
+                URL(fileURLWithPath: "/Applications/CleanDr0p.app"),
+                allowSelfBundle: true
+            )
+        )
+
+        let script = try UpdaterService.buildRelaunchSwapShellScript(
+            currentAppPath: "/Applications/CleanDr0p.app",
+            stagedAppPath: "/tmp/staging/CleanDr0p.app",
+            stagingDirPath: "/tmp/staging",
+            pid: 9999
+        )
+        XCTAssertTrue(script.contains("sleep 0.25; open -- '/Applications/CleanDr0p.app'"))
+    }
 }

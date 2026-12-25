@@ -328,7 +328,7 @@ public enum UpdaterService {
         guard normalizedCurrent.pathExtension.lowercased() == "app" else {
             throw UpdateError.notRunningFromAppBundle
         }
-        guard !RemovalService.isProtectedPath(normalizedCurrent) else {
+        guard !RemovalService.isProtectedPath(normalizedCurrent, allowSelfBundle: true) else {
             throw UpdateError.installFailed("Target application path is protected.")
         }
 
@@ -345,6 +345,7 @@ public enum UpdaterService {
             "mv -f -- \(qCurrent) \(qBackup)",
             "if mv -f -- \(qStaged) \(qCurrent); then rm -rf -- \(qBackup); else mv -f -- \(qBackup) \(qCurrent) 2>/dev/null || true; rm -rf -- \(qStagingDir); exit 1; fi",
             "rm -rf -- \(qStagingDir)",
+            "sleep 0.25",
             "open -- \(qCurrent)"
         ].joined(separator: "; ")
     }
@@ -359,7 +360,7 @@ public enum UpdaterService {
             try? FileManager.default.removeItem(at: stagingDir)
             throw UpdateError.notRunningFromAppBundle
         }
-        guard !RemovalService.isProtectedPath(normalizedCurrent) else {
+        guard !RemovalService.isProtectedPath(normalizedCurrent, allowSelfBundle: true) else {
             try? FileManager.default.removeItem(at: stagingDir)
             throw UpdateError.installFailed("Current application path is protected.")
         }
