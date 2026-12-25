@@ -222,10 +222,19 @@ public enum ProjectInspector {
         inaccessibleCount += editorsOutcome.inaccessibleCount
 
         // 4. Claude Code (~/.claude/projects encoded paths)
+        var claudePaths = Set(normalizedTargets)
+        for target in targets {
+            var raw = target.standardizedFileURL.path
+            while raw.count > 1 && raw.hasSuffix("/") { raw.removeLast() }
+            claudePaths.insert(raw)
+            if raw.hasPrefix("/private/var/") {
+                claudePaths.insert(String(raw.dropFirst("/private".count)))
+            }
+        }
         let claudeOutcome = scanClaudeCodeProjects(
             homeURL: homeURL,
             homeDirectory: homeDirectory,
-            normalizedTargets: normalizedTargets,
+            targetPaths: claudePaths,
             fileManager: fileManager
         )
         matches.append(contentsOf: claudeOutcome.matches)
@@ -435,7 +444,7 @@ public enum ProjectInspector {
     private static func scanClaudeCodeProjects(
         homeURL: URL,
         homeDirectory: String,
-        normalizedTargets: [String],
+        targetPaths: Set<String>,
         fileManager: FileManager
     ) -> (matches: [DiscoveredCandidate], inaccessibleCount: Int) {
         let projectsDir = homeURL.appendingPathComponent(".claude/projects", isDirectory: true)
@@ -451,7 +460,7 @@ public enum ProjectInspector {
         }
 
         var encodedVariants: Set<String> = []
-        for target in normalizedTargets {
+        for target in targetPaths {
             let slashesOnly = target.replacingOccurrences(of: "/", with: "-")
             if slashesOnly.count >= 4 {
                 encodedVariants.insert(slashesOnly)
