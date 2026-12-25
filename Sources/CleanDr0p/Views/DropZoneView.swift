@@ -26,12 +26,12 @@ struct DropZoneView: View {
                                     : ObsidianTheme.textPrimary
                             )
 
-                        Text("Drag any .app bundle or folder here to uncover and cleanly sweep away its leftover files.")
+                        Text("Drag any .app bundle, project folder, or files here to uncover linked caches, dev data, and leftovers.")
                             .font(.system(size: 12.5))
                             .foregroundStyle(ObsidianTheme.textSecondary)
                             .multilineTextAlignment(.center)
                             .lineSpacing(2)
-                            .frame(maxWidth: 280)
+                            .frame(maxWidth: 300)
                     }
 
                     Button {

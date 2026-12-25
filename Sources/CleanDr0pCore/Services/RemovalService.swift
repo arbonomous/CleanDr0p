@@ -32,6 +32,17 @@ public enum RemovalService {
         "/private/tmp"
     ]
 
+    private static let protectedHomeRelativePrefixes: [String] = [
+        ".ssh",
+        ".gnupg",
+        ".aws",
+        ".kube",
+        "Library/Keychains",
+        "Library/Mail",
+        "Library/Messages",
+        "Library/Safari"
+    ]
+
     private static let protectedHomeRelativeRoots: [String] = [
         "Library",
         "Library/Application Support",
@@ -47,13 +58,37 @@ public enum RemovalService {
         "Library/Cookies",
         "Library/LaunchAgents",
         "Library/Application Scripts",
+        "Library/Developer",
+        "Library/Developer/Xcode",
+        "Library/Developer/Xcode/DerivedData",
+        "Library/Developer/Xcode/Archives",
         "Desktop",
         "Documents",
         "Downloads",
         "Pictures",
         "Movies",
         "Music",
-        "Public"
+        "Public",
+        ".Trash",
+        ".zshrc",
+        ".zprofile",
+        ".zshenv",
+        ".bashrc",
+        ".bash_profile",
+        ".profile",
+        ".gitconfig",
+        ".netrc",
+        ".npmrc",
+        ".CFUserTextEncoding",
+        ".DS_Store",
+        ".config",
+        ".cache",
+        ".local",
+        ".local/share",
+        ".local/bin",
+        ".claude",
+        ".claude/projects",
+        ".virtualenvs"
     ]
 
     // MARK: - Protected Path Guardrails
@@ -81,6 +116,13 @@ public enum RemovalService {
 
         if normalized == normalizedHome {
             return "Your home directory cannot be removed."
+        }
+
+        for relative in protectedHomeRelativePrefixes {
+            let prefixPath = normalizedHome == "/" ? "/\(relative)" : "\(normalizedHome)/\(relative)"
+            if normalized == prefixPath || normalized.hasPrefix(prefixPath + "/") {
+                return "Protected personal or security directory (~/\(relative))."
+            }
         }
 
         for relative in protectedHomeRelativeRoots {

@@ -67,7 +67,24 @@ final class SafetyGuardrailsTests: XCTestCase {
             "\(mockHome)/Pictures",
             "\(mockHome)/Movies",
             "\(mockHome)/Music",
-            "\(mockHome)/Public"
+            "\(mockHome)/Public",
+            "\(mockHome)/.ssh",
+            "\(mockHome)/.ssh/id_ed25519",
+            "\(mockHome)/.gnupg",
+            "\(mockHome)/.aws",
+            "\(mockHome)/.kube",
+            "\(mockHome)/.zshrc",
+            "\(mockHome)/.gitconfig",
+            "\(mockHome)/.config",
+            "\(mockHome)/.cache",
+            "\(mockHome)/.local/share",
+            "\(mockHome)/.claude/projects",
+            "\(mockHome)/Library/Keychains",
+            "\(mockHome)/Library/Mail",
+            "\(mockHome)/Library/Messages",
+            "\(mockHome)/Library/Safari",
+            "\(mockHome)/Library/Developer/Xcode/DerivedData",
+            "\(mockHome)/Library/Developer/Xcode/Archives"
         ]
 
         for path in blockedPaths {
@@ -85,7 +102,9 @@ final class SafetyGuardrailsTests: XCTestCase {
             "\(mockHome)/Library/Application Support/MyCoolApp",
             "\(mockHome)/Library/Preferences/com.example.MyCoolApp.plist",
             "/Library/LaunchDaemons/com.example.MyCoolApp.helper.plist",
-            "\(mockHome)/Downloads/MyDisposableFolder"
+            "\(mockHome)/Downloads/MyDisposableFolder",
+            "\(mockHome)/.config/myproject",
+            "\(mockHome)/Library/Developer/Xcode/DerivedData/MyApp-abc123"
         ]
 
         for path in allowedPaths {

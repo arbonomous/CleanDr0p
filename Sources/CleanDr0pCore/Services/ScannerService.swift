@@ -197,139 +197,392 @@ public enum ScannerService {
 
     // MARK: - Main Scan Entry Point
 
-    public static func scan(url rawURL: URL) async throws -> ScanResult {
+    public static func scan(
+        url rawURL: URL,
+        onProgress: (@Sendable (ScanPhase) -> Void)? = nil
+    ) async throws -> ScanResult {
+        try await scan(urls: [rawURL], onProgress: onProgress)
+    }
+
+    public static func scan(
+        urls rawURLs: [URL],
+        onProgress: (@Sendable (ScanPhase) -> Void)? = nil
+    ) async throws -> ScanResult {
         let startTime = Date()
-        let targetURL = rawURL.standardizedFileURL
+        onProgress?(.inspectingTargets)
+
         let fileManager = FileManager.default
+        var seenTargets: Set<String> = []
+        var targetURLs: [URL] = []
 
-        guard itemExists(at: targetURL, fileManager: fileManager) else {
-            throw ScanError.itemNotFound(targetURL.path)
+        for rawURL in rawURLs {
+            let standardized = rawURL.standardizedFileURL
+            let key = normalizedPathForCompare(standardized.path)
+            guard !seenTargets.contains(key) else { continue }
+            seenTargets.insert(key)
+
+            guard itemExists(at: standardized, fileManager: fileManager) else {
+                throw ScanError.itemNotFound(standardized.path)
+            }
+            if let reason = RemovalService.protectedReason(for: standardized) {
+                throw ScanError.protectedPath(path: standardized.path, reason: reason)
+            }
+            targetURLs.append(standardized)
         }
 
-        if let reason = RemovalService.protectedReason(for: targetURL) {
-            throw ScanError.protectedPath(path: targetURL.path, reason: reason)
+        guard let primaryURL = targetURLs.first else {
+            throw ScanError.itemNotFound("(empty selection)")
         }
 
-        let targetKind = determineTargetKind(for: targetURL, fileManager: fileManager)
-        let metadata: AppMetadata? = (targetKind == .application) ? parseAppMetadata(at: targetURL) : nil
-        let displayName = resolvedDisplayName(for: targetURL, kind: targetKind, metadata: metadata)
-
-        let runningApps: [RunningAppInfo]
-        if targetKind == .application {
-            runningApps = await findRunningApps(for: targetURL, bundleIdentifier: metadata?.bundleIdentifier)
-        } else {
-            runningApps = []
+        struct PreparedTarget: Sendable {
+            let url: URL
+            let kind: DropTargetKind
+            let displayName: String
+            let appMetadata: AppMetadata?
+            let projectMetadata: ProjectMetadata
+            let creationDate: Date?
         }
 
-        let scanOutput = try await Task.detached(priority: .userInitiated) { () -> (items: [LeftoverItem], inaccessibleCount: Int) in
-            if Task.isCancelled {
-                throw ScanError.cancelled
+        var preparedTargets: [PreparedTarget] = []
+        preparedTargets.reserveCapacity(targetURLs.count)
+
+        var allRunningApps: [RunningAppInfo] = []
+        var seenPIDs: Set<pid_t> = []
+
+        for url in targetURLs {
+            if Task.isCancelled { throw ScanError.cancelled }
+            let kind = determineTargetKind(for: url, fileManager: fileManager)
+            let appMeta: AppMetadata? = (kind == .application) ? parseAppMetadata(at: url) : nil
+            let projMeta = ProjectInspector.inspectProject(at: url)
+            let name = resolvedDisplayName(for: url, kind: kind, metadata: appMeta)
+            let createdAt = DeepDiscoveryService.creationDate(of: url, fileManager: fileManager)
+
+            if kind == .application {
+                let running = await findRunningApps(for: url, bundleIdentifier: appMeta?.bundleIdentifier)
+                for info in running where !seenPIDs.contains(info.id) {
+                    seenPIDs.insert(info.id)
+                    allRunningApps.append(info)
+                }
             }
 
-            let fm = FileManager.default
-            let homeURL = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
-            var candidates: [CandidateEntry] = []
-            var inaccessibleCount = 0
-
-            let primaryCategory: LeftoverCategory
-            switch targetKind {
-            case .application: primaryCategory = .app
-            case .folder: primaryCategory = .folder
-            case .file: primaryCategory = .file
-            }
-
-            candidates.append(
-                CandidateEntry(
-                    url: targetURL,
-                    category: primaryCategory,
-                    isPrimaryTarget: true,
-                    matchReason: targetKind == .application ? "Dropped application bundle" : "Dropped item"
+            preparedTargets.append(
+                PreparedTarget(
+                    url: url,
+                    kind: kind,
+                    displayName: name,
+                    appMetadata: appMeta,
+                    projectMetadata: projMeta,
+                    creationDate: createdAt
                 )
             )
+        }
 
-            switch targetKind {
-            case .application:
-                let profile = makeMatchProfile(metadata: metadata ?? AppMetadata(), appURL: targetURL)
-                let locations = standardAppSearchLocations(homeURL: homeURL)
+        let primaryTarget = preparedTargets[0]
+        let overallDisplayName: String
+        if preparedTargets.count == 1 {
+            overallDisplayName = primaryTarget.displayName
+        } else {
+            overallDisplayName = "\(preparedTargets.count) Items"
+        }
 
-                for location in locations {
-                    if Task.isCancelled { throw ScanError.cancelled }
-                    let outcome = scanDirectory(location, profile: profile, fileManager: fm)
-                    candidates.append(contentsOf: outcome.matches)
-                    inaccessibleCount += outcome.inaccessibleCount
+        let allEcosystems = Array(Set(preparedTargets.flatMap { $0.projectMetadata.detectedEcosystems })).sorted()
+        let collectedTargets = preparedTargets
+
+        let scanOutput = try await Task.detached(priority: .userInitiated) { () -> (items: [LeftoverItem], inaccessibleCount: Int) in
+            if Task.isCancelled { throw ScanError.cancelled }
+
+            let fm = FileManager.default
+            let homeDirectory = NSHomeDirectory()
+            let homeURL = URL(fileURLWithPath: homeDirectory, isDirectory: true)
+            var discovered: [DiscoveredCandidate] = []
+            var inaccessibleCount = 0
+
+            // Aggregate project names, bundle IDs, and fuzzy tokens across all dropped items.
+            var aggregatedNames: Set<String> = []
+            var aggregatedBundleIDs: Set<String> = []
+            var fuzzyTokens: Set<String> = []
+            var temporalTargets: [(url: URL, creationDate: Date)] = []
+
+            for target in collectedTargets {
+                let primaryCategory: LeftoverCategory
+                switch target.kind {
+                case .application: primaryCategory = .app
+                case .folder: primaryCategory = .folder
+                case .file: primaryCategory = .file
                 }
 
-                if let bundleID = profile.bundleIdentifier, bundleID.count >= 4 {
-                    if Task.isCancelled { throw ScanError.cancelled }
-                    let varOutcome = scanDarwinVarFolders(bundleID: bundleID, profile: profile, fileManager: fm)
-                    candidates.append(contentsOf: varOutcome.matches)
-                    inaccessibleCount += varOutcome.inaccessibleCount
-                }
+                discovered.append(
+                    DiscoveredCandidate(
+                        url: target.url,
+                        category: primaryCategory,
+                        confidence: .high,
+                        isPrimaryTarget: true,
+                        matchReason: target.kind == .application ? "Dropped application bundle" : "Dropped item"
+                    )
+                )
 
-            case .folder:
-                let folderName = targetURL.lastPathComponent
-                if isEligibleFolderNameForLeftoverScan(folderName) {
-                    let folderLocations: [SearchLocation] = [
-                        SearchLocation(
-                            directory: homeURL.appendingPathComponent("Library/Caches", isDirectory: true),
-                            category: .caches,
-                            allowNameMatch: true,
-                            allowNestedVendorMatch: false,
-                            isSystemScope: false
-                        ),
-                        SearchLocation(
-                            directory: homeURL.appendingPathComponent("Library/Application Support", isDirectory: true),
-                            category: .applicationSupport,
-                            allowNameMatch: true,
-                            allowNestedVendorMatch: false,
-                            isSystemScope: false
-                        ),
-                        SearchLocation(
-                            directory: homeURL.appendingPathComponent("Library/Preferences", isDirectory: true),
-                            category: .preferences,
-                            allowNameMatch: true,
-                            allowNestedVendorMatch: false,
-                            isSystemScope: false
-                        )
-                    ]
+                aggregatedNames.formUnion(target.projectMetadata.projectNames)
+                aggregatedBundleIDs.formUnion(target.projectMetadata.bundleIdentifiers)
+                fuzzyTokens.formUnion(target.projectMetadata.projectNames)
 
-                    let loweredName = folderName.lowercased()
-                    for location in folderLocations {
-                        if Task.isCancelled { throw ScanError.cancelled }
-                        let outcome = scanDirectoryForExactFolderName(location, targetNameLowered: loweredName, fileManager: fm)
-                        candidates.append(contentsOf: outcome.matches)
-                        inaccessibleCount += outcome.inaccessibleCount
+                if let appMeta = target.appMetadata {
+                    if let bid = appMeta.bundleIdentifier, !bid.isEmpty {
+                        aggregatedBundleIDs.insert(bid)
+                    }
+                    let stem = target.url.deletingPathExtension().lastPathComponent
+                    for candidate in [appMeta.displayName, appMeta.bundleName, appMeta.executableName, stem] {
+                        if let raw = candidate?.trimmingCharacters(in: .whitespacesAndNewlines),
+                           isEligibleFolderNameForLeftoverScan(raw) {
+                            aggregatedNames.insert(raw.lowercased())
+                            fuzzyTokens.insert(raw.lowercased())
+                        }
                     }
                 }
 
-            case .file:
-                break
+                if target.kind == .folder || target.kind == .file {
+                    let cleanStem = ProjectInspector.cleanedFileStem(for: target.url).lowercased()
+                    if cleanStem.count >= 4 {
+                        fuzzyTokens.insert(cleanStem)
+                    }
+                }
+
+                if let createdAt = target.creationDate {
+                    temporalTargets.append((url: target.url, creationDate: createdAt))
+                }
             }
 
-            let filtered = deduplicateAndPruneCandidates(candidates)
-            var items: [LeftoverItem] = []
-            items.reserveCapacity(filtered.count)
+            // Phase 2: Xcode, editors, Claude Code, dotfiles, XDG & Python virtualenvs
+            onProgress?(.scanningDevTools)
+            if Task.isCancelled { throw ScanError.cancelled }
 
-            for entry in filtered {
+            let devToolOutcome = ProjectInspector.scanDevToolReferences(
+                for: collectedTargets.map { $0.url },
+                projectNames: aggregatedNames,
+                bundleIdentifiers: aggregatedBundleIDs,
+                homeDirectory: homeDirectory,
+                fileManager: fm
+            )
+            discovered.append(contentsOf: devToolOutcome.matches)
+            inaccessibleCount += devToolOutcome.inaccessibleCount
+
+            // Phase 3: macOS Library & /private/var/folders leftover scan
+            onProgress?(.scanningLibrary)
+            if Task.isCancelled { throw ScanError.cancelled }
+
+            let appLocations = standardAppSearchLocations(homeURL: homeURL)
+            let projectLibraryLocations: [SearchLocation] = [
+                SearchLocation(
+                    directory: homeURL.appendingPathComponent("Library/Application Support", isDirectory: true),
+                    category: .applicationSupport,
+                    allowNameMatch: true,
+                    allowNestedVendorMatch: false,
+                    isSystemScope: false
+                ),
+                SearchLocation(
+                    directory: homeURL.appendingPathComponent("Library/Caches", isDirectory: true),
+                    category: .caches,
+                    allowNameMatch: true,
+                    allowNestedVendorMatch: false,
+                    isSystemScope: false
+                ),
+                SearchLocation(
+                    directory: homeURL.appendingPathComponent("Library/Preferences", isDirectory: true),
+                    category: .preferences,
+                    allowNameMatch: true,
+                    allowNestedVendorMatch: false,
+                    isSystemScope: false
+                ),
+                SearchLocation(
+                    directory: homeURL.appendingPathComponent("Library/Logs", isDirectory: true),
+                    category: .logs,
+                    allowNameMatch: true,
+                    allowNestedVendorMatch: false,
+                    isSystemScope: false
+                ),
+                SearchLocation(
+                    directory: homeURL.appendingPathComponent("Library/LaunchAgents", isDirectory: true),
+                    category: .launchAgents,
+                    allowNameMatch: false,
+                    allowNestedVendorMatch: false,
+                    isSystemScope: false
+                ),
+                SearchLocation(
+                    directory: homeURL.appendingPathComponent("Library/Containers", isDirectory: true),
+                    category: .containers,
+                    allowNameMatch: false,
+                    allowNestedVendorMatch: false,
+                    isSystemScope: false
+                ),
+                SearchLocation(
+                    directory: homeURL.appendingPathComponent("Library/Saved Application State", isDirectory: true),
+                    category: .savedState,
+                    allowNameMatch: true,
+                    allowNestedVendorMatch: false,
+                    isSystemScope: false
+                )
+            ]
+
+            for target in collectedTargets {
                 if Task.isCancelled { throw ScanError.cancelled }
-                guard !RemovalService.isProtectedPath(entry.url) else {
+
+                switch target.kind {
+                case .application:
+                    let profile = makeMatchProfile(metadata: target.appMetadata ?? AppMetadata(), appURL: target.url)
+                    for location in appLocations {
+                        if Task.isCancelled { throw ScanError.cancelled }
+                        let outcome = scanDirectory(location, profile: profile, fileManager: fm)
+                        for match in outcome.matches {
+                            discovered.append(
+                                DiscoveredCandidate(
+                                    url: match.url,
+                                    category: match.category,
+                                    confidence: .high,
+                                    isPrimaryTarget: match.isPrimaryTarget,
+                                    matchReason: match.matchReason
+                                )
+                            )
+                        }
+                        inaccessibleCount += outcome.inaccessibleCount
+                    }
+
+                    if let bundleID = profile.bundleIdentifier, bundleID.count >= 4 {
+                        if Task.isCancelled { throw ScanError.cancelled }
+                        let varOutcome = scanDarwinVarFolders(bundleID: bundleID, profile: profile, fileManager: fm)
+                        for match in varOutcome.matches {
+                            discovered.append(
+                                DiscoveredCandidate(
+                                    url: match.url,
+                                    category: match.category,
+                                    confidence: .high,
+                                    isPrimaryTarget: false,
+                                    matchReason: match.matchReason
+                                )
+                            )
+                        }
+                        inaccessibleCount += varOutcome.inaccessibleCount
+                    }
+
+                case .folder, .file:
+                    let targetNames = target.projectMetadata.projectNames
+                    for name in targetNames where isEligibleFolderNameForLeftoverScan(name) {
+                        let lowered = name.lowercased()
+                        for location in projectLibraryLocations where location.allowNameMatch {
+                            if Task.isCancelled { throw ScanError.cancelled }
+                            let outcome = scanDirectoryForExactFolderName(location, targetNameLowered: lowered, fileManager: fm)
+                            for match in outcome.matches {
+                                discovered.append(
+                                    DiscoveredCandidate(
+                                        url: match.url,
+                                        category: match.category,
+                                        confidence: .high,
+                                        isPrimaryTarget: false,
+                                        matchReason: match.matchReason
+                                    )
+                                )
+                            }
+                            inaccessibleCount += outcome.inaccessibleCount
+                        }
+                    }
+
+                    for bundleID in target.projectMetadata.bundleIdentifiers where bundleID.count >= 4 {
+                        if Task.isCancelled { throw ScanError.cancelled }
+                        let syntheticMeta = AppMetadata(bundleIdentifier: bundleID)
+                        let profile = makeMatchProfile(metadata: syntheticMeta, appURL: target.url)
+                        for location in projectLibraryLocations {
+                            let outcome = scanDirectory(location, profile: profile, fileManager: fm)
+                            for match in outcome.matches {
+                                discovered.append(
+                                    DiscoveredCandidate(
+                                        url: match.url,
+                                        category: match.category,
+                                        confidence: .high,
+                                        isPrimaryTarget: false,
+                                        matchReason: "Matches project bundle ID"
+                                    )
+                                )
+                            }
+                            inaccessibleCount += outcome.inaccessibleCount
+                        }
+                        let varOutcome = scanDarwinVarFolders(bundleID: bundleID, profile: profile, fileManager: fm)
+                        for match in varOutcome.matches {
+                            discovered.append(
+                                DiscoveredCandidate(
+                                    url: match.url,
+                                    category: match.category,
+                                    confidence: .high,
+                                    isPrimaryTarget: false,
+                                    matchReason: "Matches project bundle ID"
+                                )
+                            )
+                        }
+                        inaccessibleCount += varOutcome.inaccessibleCount
+                    }
+                }
+            }
+
+            // Phase 4: Incoming symlinks, sibling/fuzzy name links, Spotlight & creation-time correlation
+            onProgress?(.runningSpotlightAndTemporal)
+            if Task.isCancelled { throw ScanError.cancelled }
+
+            let symlinkMatches = DeepDiscoveryService.scanIncomingSymlinks(
+                for: collectedTargets.map { $0.url },
+                homeDirectory: homeDirectory,
+                fileManager: fm
+            )
+            discovered.append(contentsOf: symlinkMatches)
+
+            let fuzzyMatches = DeepDiscoveryService.scanSiblingAndFuzzyMatches(
+                for: collectedTargets.map { $0.url },
+                tokens: Array(fuzzyTokens),
+                homeDirectory: homeDirectory,
+                includeSpotlight: true,
+                fileManager: fm
+            )
+            discovered.append(contentsOf: fuzzyMatches)
+
+            if !temporalTargets.isEmpty {
+                let temporalOutcome = DeepDiscoveryService.scanTemporalMatches(
+                    for: temporalTargets,
+                    homeDirectory: homeDirectory,
+                    includeSpotlight: true,
+                    maxResults: 50,
+                    fileManager: fm
+                )
+                discovered.append(contentsOf: temporalOutcome.matches)
+                inaccessibleCount += temporalOutcome.inaccessibleCount
+            }
+
+            // Phase 5: Deduplicate (preferring High Confidence over Possible), prune descendants & calculate sizes
+            onProgress?(.calculatingSizes)
+            if Task.isCancelled { throw ScanError.cancelled }
+
+            let merged = mergeAndPruneDiscoveredCandidates(discovered)
+            var items: [LeftoverItem] = []
+            items.reserveCapacity(merged.count)
+
+            for candidate in merged {
+                if Task.isCancelled { throw ScanError.cancelled }
+                guard !RemovalService.isProtectedPath(candidate.url, homeDirectory: homeDirectory) else {
                     continue
                 }
-                let size = SizeCalculator.calculateSizeSync(of: entry.url)
-                let parentPath = entry.url.deletingLastPathComponent().path
-                let requiresAdmin = entry.url.path.hasPrefix("/Library/")
-                    || entry.url.path.hasPrefix("/private/var/folders/")
+                let size = SizeCalculator.calculateSizeSync(of: candidate.url)
+                let parentPath = candidate.url.deletingLastPathComponent().path
+                let requiresAdmin = candidate.url.path.hasPrefix("/Library/")
+                    || candidate.url.path.hasPrefix("/private/var/folders/")
                     || !fm.isWritableFile(atPath: parentPath)
 
                 items.append(
                     LeftoverItem(
-                        url: entry.url,
-                        category: entry.category,
+                        url: candidate.url,
+                        category: candidate.category,
                         sizeBytes: size,
-                        isSelected: true,
-                        isPrimaryTarget: entry.isPrimaryTarget,
-                        requiresAdminLikely: entry.isPrimaryTarget ? !fm.isWritableFile(atPath: parentPath) : requiresAdmin,
-                        matchReason: entry.matchReason
+                        isSelected: candidate.confidence == .high,
+                        isPrimaryTarget: candidate.isPrimaryTarget,
+                        requiresAdminLikely: candidate.isPrimaryTarget ? !fm.isWritableFile(atPath: parentPath) : requiresAdmin,
+                        matchReason: candidate.matchReason,
+                        confidence: candidate.confidence,
+                        creationDeltaSeconds: candidate.creationDeltaSeconds,
+                        isTemporalOnly: candidate.isTemporalOnly
                     )
                 )
             }
@@ -339,15 +592,93 @@ public enum ScannerService {
 
         let elapsed = Date().timeIntervalSince(startTime)
         return ScanResult(
-            targetURL: targetURL,
-            targetKind: targetKind,
-            displayName: displayName,
-            metadata: metadata,
+            targetURL: primaryURL,
+            targetURLs: targetURLs,
+            targetKind: primaryTarget.kind,
+            displayName: overallDisplayName,
+            metadata: preparedTargets.count == 1 ? primaryTarget.appMetadata : nil,
             items: scanOutput.items,
-            runningApps: runningApps,
+            runningApps: allRunningApps,
             inaccessibleDirectoryCount: scanOutput.inaccessibleCount,
-            scanDuration: elapsed
+            scanDuration: elapsed,
+            temporalWindow: .fifteenMinutes,
+            projectEcosystems: allEcosystems,
+            targetCreationDate: primaryTarget.creationDate
         )
+    }
+
+    private static func mergeAndPruneDiscoveredCandidates(_ candidates: [DiscoveredCandidate]) -> [DiscoveredCandidate] {
+        var bestByPath: [String: DiscoveredCandidate] = [:]
+
+        for candidate in candidates {
+            let key = normalizedPathForCompare(candidate.url.path)
+            guard let existing = bestByPath[key] else {
+                bestByPath[key] = candidate
+                continue
+            }
+
+            let mergedDelta = existing.creationDeltaSeconds ?? candidate.creationDeltaSeconds
+            let existingRank = candidateRank(existing)
+            let newRank = candidateRank(candidate)
+
+            if newRank > existingRank {
+                bestByPath[key] = DiscoveredCandidate(
+                    url: candidate.url,
+                    category: candidate.category,
+                    confidence: candidate.confidence,
+                    isPrimaryTarget: candidate.isPrimaryTarget,
+                    matchReason: candidate.matchReason,
+                    creationDeltaSeconds: mergedDelta,
+                    isTemporalOnly: candidate.isTemporalOnly
+                )
+            } else if existing.creationDeltaSeconds == nil && candidate.creationDeltaSeconds != nil {
+                bestByPath[key] = DiscoveredCandidate(
+                    url: existing.url,
+                    category: existing.category,
+                    confidence: existing.confidence,
+                    isPrimaryTarget: existing.isPrimaryTarget,
+                    matchReason: existing.matchReason,
+                    creationDeltaSeconds: mergedDelta,
+                    isTemporalOnly: existing.isTemporalOnly
+                )
+            }
+        }
+
+        // Primary targets and high-confidence parents precede descendants so sizes are never double-counted.
+        let sorted = bestByPath.values.sorted { lhs, rhs in
+            if lhs.isPrimaryTarget != rhs.isPrimaryTarget {
+                return lhs.isPrimaryTarget
+            }
+            if lhs.confidence != rhs.confidence {
+                return lhs.confidence == .high
+            }
+            return normalizedPathForCompare(lhs.url.path).count < normalizedPathForCompare(rhs.url.path).count
+        }
+
+        var kept: [DiscoveredCandidate] = []
+        var keptPrefixes: [String] = []
+
+        for entry in sorted {
+            let normalized = normalizedPathForCompare(entry.url.path)
+            let isDescendant = keptPrefixes.contains { prefix in
+                normalized.hasPrefix(prefix)
+            }
+            if isDescendant {
+                continue
+            }
+            kept.append(entry)
+            keptPrefixes.append(normalized.hasSuffix("/") ? normalized : normalized + "/")
+        }
+
+        return kept
+    }
+
+    private static func candidateRank(_ c: DiscoveredCandidate) -> Int {
+        var score = 0
+        if c.isPrimaryTarget { score += 100 }
+        if c.confidence == .high { score += 50 }
+        if !c.isTemporalOnly { score += 20 }
+        return score
     }
 
     // MARK: - Running Application Detection & Termination

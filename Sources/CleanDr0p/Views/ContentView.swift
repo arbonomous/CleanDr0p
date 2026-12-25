@@ -55,10 +55,13 @@ struct ContentView: View {
                     case .dropZone:
                         DropZoneView(viewModel: viewModel)
                             .transition(.opacity)
-                    case .scanning(let targetName):
+                    case .scanning(let targetName, let phase):
                         ProgressStateView(
                             title: "Scanning \(targetName)…",
-                            subtitle: "Checking app bundle and macOS Library directories for leftovers."
+                            subtitle: phase,
+                            onCancel: {
+                                viewModel.resetToDropZone()
+                            }
                         )
                         .transition(.opacity)
                     case .review(let result):
@@ -226,7 +229,7 @@ struct ContentView: View {
     private var stateAnimationKey: String {
         switch viewModel.screenState {
         case .dropZone: return "dropZone"
-        case .scanning(let name): return "scanning-\(name)"
+        case .scanning(let name, _): return "scanning-\(name)"
         case .review(let result): return "review-\(result.id.uuidString)"
         case .removing(let name, let mode): return "removing-\(name)-\(mode.rawValue)"
         case .summary(let summary): return "summary-\(summary.removedCount)-\(summary.usedAdminPrivileges)"
@@ -237,6 +240,7 @@ struct ContentView: View {
 private struct ProgressStateView: View {
     let title: String
     let subtitle: String
+    var onCancel: (() -> Void)? = nil
     @State private var isSpinning: Bool = false
 
     var body: some View {
@@ -276,7 +280,18 @@ private struct ProgressStateView: View {
                     .font(.system(size: 12))
                     .foregroundStyle(ObsidianTheme.textSecondary)
                     .multilineTextAlignment(.center)
-                    .frame(maxWidth: 300)
+                    .frame(maxWidth: 320)
+                    .animation(.easeInOut(duration: 0.16), value: subtitle)
+            }
+
+            if let onCancel = onCancel {
+                Button("Cancel") {
+                    onCancel()
+                }
+                .keyboardShortcut(.cancelAction)
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .padding(.top, 2)
             }
         }
         .padding(32)

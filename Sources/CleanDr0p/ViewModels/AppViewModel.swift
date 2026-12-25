@@ -5,7 +5,7 @@ import SwiftUI
 
 enum AppScreenState {
     case dropZone
-    case scanning(targetName: String)
+    case scanning(targetName: String, phase: String)
     case review(ScanResult)
     case removing(targetName: String, mode: RemovalMode)
     case summary(RemovalSummary)
@@ -78,43 +78,66 @@ final class AppViewModel: ObservableObject {
     }
 
     func handleDroppedURLs(_ urls: [URL]) {
-        guard let firstURL = urls.first(where: { $0.isFileURL }) else {
+        let fileURLs = urls.filter { $0.isFileURL }
+        guard !fileURLs.isEmpty else {
             bannerError = "Please drop a valid application (.app), folder, or file."
             return
         }
-        scan(url: firstURL)
+        scan(urls: fileURLs)
     }
 
     func openBrowsePanel() {
         let panel = NSOpenPanel()
-        panel.title = "Choose an App or Folder to Clean"
+        panel.title = "Choose Apps, Folders, or Files to Clean"
         panel.prompt = "Scan"
         panel.canChooseFiles = true
         panel.canChooseDirectories = true
         panel.treatsFilePackagesAsDirectories = false
-        panel.allowsMultipleSelection = false
+        panel.allowsMultipleSelection = true
         panel.directoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
 
-        if panel.runModal() == .OK, let selectedURL = panel.url {
-            scan(url: selectedURL)
+        if panel.runModal() == .OK, !panel.urls.isEmpty {
+            scan(urls: panel.urls)
         }
     }
 
     func scan(url: URL) {
+        scan(urls: [url])
+    }
+
+    func scan(urls: [URL]) {
+        guard !urls.isEmpty else { return }
+
         activeTask?.cancel()
         bannerError = nil
         statusNotice = nil
         showPermanentDeleteConfirmation = false
 
-        let targetName = url.deletingPathExtension().lastPathComponent.isEmpty
-            ? url.lastPathComponent
-            : (url.pathExtension.lowercased() == "app" ? url.deletingPathExtension().lastPathComponent : url.lastPathComponent)
+        let targetName: String
+        if urls.count == 1, let first = urls.first {
+            let ext = first.pathExtension.lowercased()
+            if ext == "app" {
+                targetName = first.deletingPathExtension().lastPathComponent
+            } else {
+                targetName = first.lastPathComponent
+            }
+        } else {
+            targetName = "\(urls.count) Items"
+        }
 
-        screenState = .scanning(targetName: targetName)
+        screenState = .scanning(targetName: targetName, phase: ScanPhase.inspectingTargets.rawValue)
 
         activeTask = Task { [weak self] in
             do {
-                let result = try await ScannerService.scan(url: url)
+                let result = try await ScannerService.scan(urls: urls) { phase in
+                    Task { @MainActor [weak self] in
+                        guard let self = self,
+                              case .scanning(let activeName, _) = self.screenState else {
+                            return
+                        }
+                        self.screenState = .scanning(targetName: activeName, phase: phase.rawValue)
+                    }
+                }
                 guard !Task.isCancelled else { return }
                 self?.screenState = .review(result)
             } catch ScanError.cancelled {
@@ -133,18 +156,53 @@ final class AppViewModel: ObservableObject {
         screenState = .review(result)
     }
 
+    /// Selects all High-Confidence items without altering Possibly Related selections.
     func selectAll() {
         guard case .review(var result) = screenState else { return }
-        for index in result.items.indices {
+        for index in result.items.indices where result.items[index].confidence == .high {
             result.items[index].isSelected = true
         }
         screenState = .review(result)
     }
 
+    /// Deselects all High-Confidence items without altering Possibly Related selections.
     func deselectAll() {
         guard case .review(var result) = screenState else { return }
-        for index in result.items.indices {
+        for index in result.items.indices where result.items[index].confidence == .high {
             result.items[index].isSelected = false
+        }
+        screenState = .review(result)
+    }
+
+    func selectAllVisiblePossible() {
+        guard case .review(var result) = screenState else { return }
+        let visibleIDs = Set(result.visiblePossibleItems.map { $0.id })
+        for index in result.items.indices where visibleIDs.contains(result.items[index].id) {
+            result.items[index].isSelected = true
+        }
+        screenState = .review(result)
+    }
+
+    func deselectAllVisiblePossible() {
+        guard case .review(var result) = screenState else { return }
+        for index in result.items.indices where result.items[index].confidence == .possible {
+            result.items[index].isSelected = false
+        }
+        screenState = .review(result)
+    }
+
+    func setTemporalWindow(_ window: TemporalWindow) {
+        guard case .review(var result) = screenState else { return }
+        result.temporalWindow = window
+        // Automatically deselect any temporal-only item that falls outside the newly narrowed window.
+        for index in result.items.indices {
+            let item = result.items[index]
+            if item.isTemporalOnly {
+                let delta = abs(item.creationDeltaSeconds ?? .infinity)
+                if delta > window.seconds {
+                    result.items[index].isSelected = false
+                }
+            }
         }
         screenState = .review(result)
     }

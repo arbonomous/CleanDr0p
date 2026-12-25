@@ -6,6 +6,37 @@ public enum DropTargetKind: String, Sendable, Equatable, Hashable {
     case file
 }
 
+public enum MatchConfidence: String, Sendable, Equatable, Hashable {
+    case high
+    case possible
+}
+
+public enum TemporalWindow: Int, CaseIterable, Identifiable, Sendable, Hashable {
+    case fifteenMinutes = 900
+    case oneHour = 3600
+    case twentyFourHours = 86400
+
+    public var id: Int { rawValue }
+
+    public var seconds: TimeInterval { TimeInterval(rawValue) }
+
+    public var label: String {
+        switch self {
+        case .fifteenMinutes: return "±15m"
+        case .oneHour: return "±1h"
+        case .twentyFourHours: return "±24h"
+        }
+    }
+}
+
+public enum ScanPhase: String, Sendable, Equatable {
+    case inspectingTargets = "Inspecting target & project manifests…"
+    case scanningDevTools = "Checking Xcode, editor & agent workspaces…"
+    case scanningLibrary = "Scanning Library locations & dotfiles…"
+    case runningSpotlightAndTemporal = "Running Spotlight & creation-time correlation…"
+    case calculatingSizes = "Calculating disk sizes…"
+}
+
 public enum LeftoverCategory: String, CaseIterable, Identifiable, Sendable, Hashable {
     case app = "App"
     case folder = "Folder"
@@ -24,6 +55,13 @@ public enum LeftoverCategory: String, CaseIterable, Identifiable, Sendable, Hash
     case helperTools = "Helper Tools"
     case scripts = "Scripts"
     case systemCaches = "System Caches"
+    case developerData = "Developer Data"
+    case editorState = "Editor Workspaces"
+    case agentState = "AI & CLI State"
+    case dotfiles = "Dotfiles & Config"
+    case symlinks = "Symlinks"
+    case relatedFiles = "Related Files"
+    case timeCorrelated = "Created Nearby"
 
     public var id: String { rawValue }
 
@@ -46,6 +84,13 @@ public enum LeftoverCategory: String, CaseIterable, Identifiable, Sendable, Hash
         case .helperTools: return 14
         case .scripts: return 15
         case .systemCaches: return 16
+        case .developerData: return 17
+        case .editorState: return 18
+        case .agentState: return 19
+        case .dotfiles: return 20
+        case .symlinks: return 21
+        case .relatedFiles: return 22
+        case .timeCorrelated: return 23
         }
     }
 
@@ -68,6 +113,13 @@ public enum LeftoverCategory: String, CaseIterable, Identifiable, Sendable, Hash
         case .helperTools: return "wrench.and.screwdriver.fill"
         case .scripts: return "terminal.fill"
         case .systemCaches: return "tray.full.fill"
+        case .developerData: return "hammer.fill"
+        case .editorState: return "chevron.left.forwardslash.chevron.right"
+        case .agentState: return "cpu.fill"
+        case .dotfiles: return "gearshape.fill"
+        case .symlinks: return "arrow.triangle.branch"
+        case .relatedFiles: return "link"
+        case .timeCorrelated: return "clock.fill"
         }
     }
 }
@@ -81,6 +133,9 @@ public struct LeftoverItem: Identifiable, Hashable, Sendable {
     public let isPrimaryTarget: Bool
     public let requiresAdminLikely: Bool
     public let matchReason: String
+    public let confidence: MatchConfidence
+    public let creationDeltaSeconds: TimeInterval?
+    public let isTemporalOnly: Bool
 
     public init(
         id: UUID = UUID(),
@@ -90,7 +145,10 @@ public struct LeftoverItem: Identifiable, Hashable, Sendable {
         isSelected: Bool = true,
         isPrimaryTarget: Bool = false,
         requiresAdminLikely: Bool = false,
-        matchReason: String
+        matchReason: String,
+        confidence: MatchConfidence = .high,
+        creationDeltaSeconds: TimeInterval? = nil,
+        isTemporalOnly: Bool = false
     ) {
         self.id = id
         self.url = url
@@ -100,6 +158,9 @@ public struct LeftoverItem: Identifiable, Hashable, Sendable {
         self.isPrimaryTarget = isPrimaryTarget
         self.requiresAdminLikely = requiresAdminLikely
         self.matchReason = matchReason
+        self.confidence = confidence
+        self.creationDeltaSeconds = creationDeltaSeconds
+        self.isTemporalOnly = isTemporalOnly
     }
 
     public var displayName: String {
@@ -121,6 +182,30 @@ public struct LeftoverItem: Identifiable, Hashable, Sendable {
 
     public var formattedSize: String {
         ByteCountFormatter.string(fromByteCount: sizeBytes, countStyle: .file)
+    }
+
+    public var formattedCreationDelta: String? {
+        guard let delta = creationDeltaSeconds else { return nil }
+        let absDelta = abs(delta)
+        let sign = delta >= 0 ? "+" : "-"
+
+        if absDelta < 5 {
+            return "Created same sec"
+        }
+        if absDelta < 60 {
+            return "Created \(sign)\(Int(absDelta.rounded()))s"
+        }
+        if absDelta < 3600 {
+            let minutes = max(1, Int((absDelta / 60.0).rounded()))
+            return "Created \(sign)\(minutes)m"
+        }
+        let totalMinutes = Int((absDelta / 60.0).rounded())
+        let hours = totalMinutes / 60
+        let minutes = totalMinutes % 60
+        if minutes == 0 {
+            return "Created \(sign)\(hours)h"
+        }
+        return "Created \(sign)\(hours)h \(minutes)m"
     }
 }
 
@@ -171,6 +256,7 @@ public struct AppMetadata: Equatable, Sendable {
 public struct ScanResult: Identifiable, Equatable, Sendable {
     public let id: UUID
     public let targetURL: URL
+    public let targetURLs: [URL]
     public let targetKind: DropTargetKind
     public let displayName: String
     public let metadata: AppMetadata?
@@ -178,20 +264,32 @@ public struct ScanResult: Identifiable, Equatable, Sendable {
     public var runningApps: [RunningAppInfo]
     public let inaccessibleDirectoryCount: Int
     public let scanDuration: TimeInterval
+    public var temporalWindow: TemporalWindow
+    public let projectEcosystems: [String]
+    public let targetCreationDate: Date?
 
     public init(
         id: UUID = UUID(),
         targetURL: URL,
+        targetURLs: [URL]? = nil,
         targetKind: DropTargetKind,
         displayName: String,
         metadata: AppMetadata? = nil,
         items: [LeftoverItem],
         runningApps: [RunningAppInfo] = [],
         inaccessibleDirectoryCount: Int = 0,
-        scanDuration: TimeInterval = 0
+        scanDuration: TimeInterval = 0,
+        temporalWindow: TemporalWindow = .fifteenMinutes,
+        projectEcosystems: [String] = [],
+        targetCreationDate: Date? = nil
     ) {
         self.id = id
         self.targetURL = targetURL
+        if let provided = targetURLs, !provided.isEmpty {
+            self.targetURLs = provided
+        } else {
+            self.targetURLs = [targetURL]
+        }
         self.targetKind = targetKind
         self.displayName = displayName
         self.metadata = metadata
@@ -199,18 +297,77 @@ public struct ScanResult: Identifiable, Equatable, Sendable {
         self.runningApps = runningApps
         self.inaccessibleDirectoryCount = inaccessibleDirectoryCount
         self.scanDuration = scanDuration
+        self.temporalWindow = temporalWindow
+        self.projectEcosystems = projectEcosystems
+        self.targetCreationDate = targetCreationDate
+    }
+
+    public var isMultiTarget: Bool {
+        targetURLs.count > 1
+    }
+
+    public var highConfidenceItems: [LeftoverItem] {
+        items.filter { $0.confidence == .high }
+    }
+
+    public var visiblePossibleItems: [LeftoverItem] {
+        possibleItems(for: temporalWindow)
+    }
+
+    public func possibleItems(for window: TemporalWindow) -> [LeftoverItem] {
+        items
+            .filter { item in
+                guard item.confidence == .possible else { return false }
+                if !item.isTemporalOnly {
+                    return true
+                }
+                guard let delta = item.creationDeltaSeconds else { return false }
+                return abs(delta) <= window.seconds
+            }
+            .sorted { lhs, rhs in
+                if lhs.isTemporalOnly != rhs.isTemporalOnly {
+                    return !lhs.isTemporalOnly
+                }
+                if lhs.isTemporalOnly && rhs.isTemporalOnly {
+                    let ld = abs(lhs.creationDeltaSeconds ?? .infinity)
+                    let rd = abs(rhs.creationDeltaSeconds ?? .infinity)
+                    if ld != rd {
+                        return ld < rd
+                    }
+                }
+                if lhs.sizeBytes != rhs.sizeBytes {
+                    return lhs.sizeBytes > rhs.sizeBytes
+                }
+                return lhs.displayPath.localizedCaseInsensitiveCompare(rhs.displayPath) == .orderedAscending
+            }
+    }
+
+    public var totalPossibleItemsCount: Int {
+        items.filter { $0.confidence == .possible }.count
+    }
+
+    public func possibleItemCount(for window: TemporalWindow) -> Int {
+        possibleItems(for: window).count
+    }
+
+    public var hasTemporalPossibleItems: Bool {
+        items.contains { $0.confidence == .possible && $0.isTemporalOnly }
+    }
+
+    public var visibleItems: [LeftoverItem] {
+        highConfidenceItems + visiblePossibleItems
     }
 
     public var totalSizeBytes: Int64 {
-        items.reduce(0) { $0 + $1.sizeBytes }
+        visibleItems.reduce(0) { $0 + $1.sizeBytes }
     }
 
     public var selectedItems: [LeftoverItem] {
-        items.filter { $0.isSelected }
+        visibleItems.filter { $0.isSelected }
     }
 
     public var selectedSizeBytes: Int64 {
-        items.reduce(0) { $1.isSelected ? $0 + $1.sizeBytes : $0 }
+        visibleItems.reduce(0) { $1.isSelected ? $0 + $1.sizeBytes : $0 }
     }
 
     public var formattedTotalSize: String {
@@ -226,15 +383,29 @@ public struct ScanResult: Identifiable, Equatable, Sendable {
     }
 
     public var allSelected: Bool {
-        !items.isEmpty && items.allSatisfy { $0.isSelected }
+        let high = highConfidenceItems
+        return !high.isEmpty && high.allSatisfy { $0.isSelected }
+    }
+
+    public var noneHighConfidenceSelected: Bool {
+        highConfidenceItems.allSatisfy { !$0.isSelected }
     }
 
     public var noneSelected: Bool {
-        items.allSatisfy { !$0.isSelected }
+        selectedItems.isEmpty
     }
 
-    public var groupedItems: [(category: LeftoverCategory, items: [LeftoverItem])] {
-        let grouped = Dictionary(grouping: items, by: { $0.category })
+    public var allVisiblePossibleSelected: Bool {
+        let possible = visiblePossibleItems
+        return !possible.isEmpty && possible.allSatisfy { $0.isSelected }
+    }
+
+    public var noneVisiblePossibleSelected: Bool {
+        visiblePossibleItems.allSatisfy { !$0.isSelected }
+    }
+
+    public var groupedHighConfidenceItems: [(category: LeftoverCategory, items: [LeftoverItem])] {
+        let grouped = Dictionary(grouping: highConfidenceItems, by: { $0.category })
         return grouped
             .map { category, groupItems in
                 let sortedItems = groupItems.sorted { lhs, rhs in
@@ -249,6 +420,10 @@ public struct ScanResult: Identifiable, Equatable, Sendable {
                 return (category: category, items: sortedItems)
             }
             .sorted { $0.category.displayOrder < $1.category.displayOrder }
+    }
+
+    public var groupedItems: [(category: LeftoverCategory, items: [LeftoverItem])] {
+        groupedHighConfidenceItems
     }
 }
 
