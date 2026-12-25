@@ -459,28 +459,18 @@ public enum ProjectInspector {
             return ([], isPermissionDenied(error) ? 1 : 0)
         }
 
-        var encodedVariants: Set<String> = []
-        for target in targetPaths {
-            let slashesOnly = target.replacingOccurrences(of: "/", with: "-")
-            if slashesOnly.count >= 4 {
-                encodedVariants.insert(slashesOnly)
-            }
-            let normalizedAll = target
-                .replacingOccurrences(of: "/", with: "-")
-                .replacingOccurrences(of: ".", with: "-")
-                .replacingOccurrences(of: "_", with: "-")
-                .replacingOccurrences(of: " ", with: "-")
-            if normalizedAll.count >= 4 {
-                encodedVariants.insert(normalizedAll)
-            }
-        }
+        let encodedVariants = Set(
+            targetPaths
+                .map { claudeNormalizedKey($0) }
+                .filter { $0.count >= 4 }
+        )
 
         var matches: [DiscoveredCandidate] = []
         for entry in entries {
             guard !RemovalService.isProtectedPath(entry, homeDirectory: homeDirectory) else { continue }
-            let name = entry.lastPathComponent
+            let normalizedName = claudeNormalizedKey(entry.lastPathComponent)
             let isMatch = encodedVariants.contains { variant in
-                name == variant || name.hasPrefix(variant + "-")
+                normalizedName == variant || normalizedName.hasPrefix(variant + "-")
             }
             if isMatch {
                 matches.append(
@@ -495,6 +485,17 @@ public enum ProjectInspector {
         }
 
         return (matches, 0)
+    }
+
+    private static func claudeNormalizedKey(_ input: String) -> String {
+        String(
+            input.lowercased().unicodeScalars.map { scalar in
+                let v = scalar.value
+                let isASCIILetter = (v >= 0x61 && v <= 0x7A)
+                let isASCIIDigit = (v >= 0x30 && v <= 0x39)
+                return (isASCIILetter || isASCIIDigit) ? Character(scalar) : "-"
+            }
+        )
     }
 
     private static func scanDotfilesAndXDG(
